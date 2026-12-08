@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.2] - 2026-12-08
+
+### Fixed
+
+- Fixed an IPv6 leak in the boot kill switch when the `iptables` backend cannot
+  restore its `ip6tables` rules: IPv6 is now fail-closed via `ip6tables`, and if
+  that is unavailable, IPv6 is disabled in the kernel instead of being left
+  unrestricted.
+- Restored only the IPv6 sysctls that `torsystem` changed, so interfaces the user
+  had already disabled stay disabled after `stop`.
+
 ## [1.8.1] - 2026-11-02
 
 ### Added
@@ -143,7 +154,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `iptables`, with `install`, `start`, `stop`, `restart`, `status` and `check`
   commands, multi-distro package detection, and a built-in leak check.
 
-[Unreleased]: https://github.com/amgpulse/torsystem/compare/v1.8.1...HEAD
+[Unreleased]: https://github.com/amgpulse/torsystem/compare/v1.8.2...HEAD
+[1.8.2]: https://github.com/amgpulse/torsystem/compare/v1.8.1...v1.8.2
 [1.8.1]: https://github.com/amgpulse/torsystem/compare/v1.8.0...v1.8.1
 [1.8.0]: https://github.com/amgpulse/torsystem/compare/v1.7.1...v1.8.0
 [1.7.1]: https://github.com/amgpulse/torsystem/compare/v1.7.0...v1.7.1

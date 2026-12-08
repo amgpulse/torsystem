@@ -16,7 +16,7 @@
 #
 set -euo pipefail
 
-VERSION="1.8.1"
+VERSION="1.8.2"
 
 # ---------- Colors & style ----------
 if [[ -t 1 ]]; then
