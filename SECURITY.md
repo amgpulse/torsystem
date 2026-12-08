@@ -18,7 +18,7 @@ Currently, the following versions are actively supported with security updates:
 
 1. **Dual-Backend Integrity (`nftables` & `iptables`):** We natively support `nftables` (prioritized) and legacy `iptables`. Both backends use isolated tables/chains with strict ownership checks to prevent conflicts with other system firewalls.
 2. **Boot Kill-Switch (Fail-Closed):** A dedicated systemd unit restores firewall rules before networking starts. If the full rule set cannot be restored on boot, a minimal loopback-only `DROP` policy is applied to prevent unencrypted fallback.
-3. **IPv6 & DNS Leaks:** Tor in this setup only routes IPv4. We implement strict `ip6tables`/`nftables` rules to drop all outbound IPv6 traffic. DNS requests are forcefully redirected to Tor's `DNSPort`.
+3. **IPv6 & DNS Leaks:** Tor in this setup only routes IPv4. We implement strict `ip6tables`/`nftables` rules to drop all outbound IPv6 traffic. If `ip6tables` cannot be used while restoring the boot kill switch, `torsystem` fails closed by disabling IPv6 in the kernel instead of leaving it unrestricted. DNS requests are forcefully redirected to Tor's `DNSPort`.
 4. **Race Conditions:** Applying firewall rules before Tor is fully bootstrapped is a critical flaw. We poll `journalctl` and wait for `Bootstrapped 100%` before touching the firewall.
 5. **Local Control Security:** Tor's control port is restricted to `127.0.0.1` and uses cookie authentication to prevent unauthorized identity rotation or local hijacking.
 6. **State & Snapshot Atomicity:** Firewall snapshots and routing states use atomic temp files with restrictive permissions to prevent tampering or corruption during interrupted operations.

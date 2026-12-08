@@ -60,6 +60,9 @@ NFTABLES_SAVE_PATH="/var/lib/torsystem/nftables.rules.bak"
 STATE_DIR="/var/lib/torsystem"
 STATE_FILE="$STATE_DIR/state"
 BACKEND_FILE="$STATE_DIR/firewall-backend"
+# Records the IPv6 sysctls torsystem changed when ip6tables is unusable, so
+# 'stop' can restore only the interfaces that were actually modified.
+IPV6_DISABLED_MARKER="$STATE_DIR/ipv6-disabled"
 IPTABLES_CHAIN="TORSYSTEM_OUT"
 NAT_CHAIN="TORSYSTEM_NAT"
 IP6TABLES_CHAIN="TORSYSTEM6_OUT"
@@ -137,11 +140,15 @@ is_active() {
         return 0
     elif [[ -f "$BACKEND_FILE" ]] && [[ "$(cat "$BACKEND_FILE")" == "chains" ]]; then
         command -v iptables >/dev/null 2>&1 || return 1
-        command -v ip6tables >/dev/null 2>&1 || return 1
         iptables -C OUTPUT -j "$IPTABLES_CHAIN" >/dev/null 2>&1 || return 1
         iptables -t nat -C OUTPUT -j "$NAT_CHAIN" >/dev/null 2>&1 || return 1
-        ip6tables -C OUTPUT -j "$IP6TABLES_CHAIN" >/dev/null 2>&1 || return 1
-        return 0
+        if command -v ip6tables >/dev/null 2>&1 &&
+            ip6tables -C OUTPUT -j "$IP6TABLES_CHAIN" >/dev/null 2>&1; then
+            return 0
+        fi
+        # Fallback: IPv6 is blocked by disabling it in the kernel.
+        _ipv6_kernel_disabled && return 0
+        return 1
     else
         return 0
     fi
@@ -441,18 +448,96 @@ block_ipv6_leaks() {
 }
 
 restore_ipv6() {
-    if ! command -v ip6tables >/dev/null 2>&1; then
+    local rc=0
+    if command -v ip6tables >/dev/null 2>&1; then
+        while ip6tables -C OUTPUT -j "$IP6TABLES_CHAIN" >/dev/null 2>&1; do
+            ip6tables -D OUTPUT -j "$IP6TABLES_CHAIN" || { rc=1; break; }
+        done
+        if (( rc == 0 )) && ip6tables -S "$IP6TABLES_CHAIN" >/dev/null 2>&1; then
+            ip6tables -F "$IP6TABLES_CHAIN" || rc=1
+            ip6tables -X "$IP6TABLES_CHAIN" || rc=1
+        fi
+    elif [[ -f "$IPV6_DISABLED_MARKER" ]]; then
+        # IPv6 was blocked by disabling it in the kernel, so there are no
+        # ip6tables rules to remove here.
+        return 0
+    else
         err "ip6tables is unavailable; cannot remove torsystem IPv6 rules."
         return 1
     fi
+    return "$rc"
+}
 
-    while ip6tables -C OUTPUT -j "$IP6TABLES_CHAIN" >/dev/null 2>&1; do
-        ip6tables -D OUTPUT -j "$IP6TABLES_CHAIN" || return 1
+# _ipv6_kernel_disabled — true when every IPv6 interface is disabled (or the
+# kernel has no IPv6 stack at all), i.e. IPv6 cannot leak.
+_ipv6_kernel_disabled() {
+    local p
+    for p in /proc/sys/net/ipv6/conf/*/disable_ipv6; do
+        [[ -e "$p" ]] || continue
+        [[ "$(<"$p")" == "1" ]] || return 1
     done
-    if ip6tables -S "$IP6TABLES_CHAIN" >/dev/null 2>&1; then
-        ip6tables -F "$IP6TABLES_CHAIN" || return 1
-        ip6tables -X "$IP6TABLES_CHAIN" || return 1
+    return 0
+}
+
+# _disable_ipv6_kernel — disable IPv6 for every interface and remember the
+# previous value of each sysctl so reenable_ipv6_if_disabled can undo exactly
+# what we changed. Returns 0 only if IPv6 is actually gone.
+_disable_ipv6_kernel() {
+    [[ -d /proc/sys/net/ipv6 ]] || return 0
+
+    local p orig
+    : > "$IPV6_DISABLED_MARKER" 2>/dev/null || true
+    for p in /proc/sys/net/ipv6/conf/*/disable_ipv6; do
+        [[ -e "$p" ]] || continue
+        orig="$(<"$p")" 2>/dev/null || orig=""
+        if [[ "$orig" == "1" ]]; then
+            printf '%s 1\n' "$p" >> "$IPV6_DISABLED_MARKER" 2>/dev/null || true
+            continue
+        fi
+        printf '1\n' > "$p" 2>/dev/null || continue
+        printf '%s %s\n' "$p" "${orig:-0}" >> "$IPV6_DISABLED_MARKER" 2>/dev/null || true
+    done
+
+    _ipv6_kernel_disabled
+}
+
+# reenable_ipv6_if_disabled — undo the kernel-off fallback. Only sysctls that
+# torsystem changed are touched; interfaces the user had already disabled stay
+# disabled.
+reenable_ipv6_if_disabled() {
+    [[ -f "$IPV6_DISABLED_MARKER" ]] || return 0
+    local path orig
+    while read -r path orig; do
+        [[ -n "$path" && -e "$path" ]] || continue
+        printf '%s\n' "${orig:-0}" > "$path" 2>/dev/null || true
+    done < "$IPV6_DISABLED_MARKER"
+    rm -f "$IPV6_DISABLED_MARKER"
+    return 0
+}
+
+# apply_fail_closed_ipv6_rules — last-resort IPv6 kill switch.
+# Used when the normal IPv6 block cannot be installed (typically during the
+# boot hook): try ip6tables, and if that is missing or broken, disable IPv6 in
+# the kernel. Returns 0 only when outbound IPv6 is actually prevented.
+apply_fail_closed_ipv6_rules() {
+    if command -v ip6tables >/dev/null 2>&1; then
+        ip6tables -N "$IP6TABLES_CHAIN" 2>/dev/null || true
+        ip6tables -F "$IP6TABLES_CHAIN" 2>/dev/null || true
+        if ip6tables -A "$IP6TABLES_CHAIN" -o lo -j ACCEPT 2>/dev/null &&
+            ip6tables -A "$IP6TABLES_CHAIN" -j DROP 2>/dev/null &&
+            { ip6tables -C OUTPUT -j "$IP6TABLES_CHAIN" >/dev/null 2>&1 ||
+                ip6tables -I OUTPUT 1 -j "$IP6TABLES_CHAIN" 2>/dev/null; } &&
+            ip6tables -C OUTPUT -j "$IP6TABLES_CHAIN" >/dev/null 2>&1; then
+            return 0
+        fi
     fi
+
+    if [[ ! -d /proc/sys/net/ipv6 ]] || _disable_ipv6_kernel; then
+        [[ -d /proc/sys/net/ipv6 ]] &&
+            warn "ip6tables could not block IPv6; IPv6 has been disabled in the kernel instead."
+        return 0
+    fi
+    return 1
 }
 
 save_nftables_snapshot() {
@@ -646,6 +731,7 @@ cmd_start() {
         elif [[ "$stale_backend" == "chains" ]]; then
             remove_iptables_rules || die "Could not remove stale torsystem IPv4 chains; run 'stop' before retrying."
             restore_ipv6 || die "Could not remove stale torsystem IPv6 rules; run 'stop' before retrying."
+            reenable_ipv6_if_disabled
         fi
     else
         if [[ "$backend" == "nftables" ]]; then
@@ -690,7 +776,7 @@ cmd_start() {
         printf '%s\n' "starting" > "$STATE_FILE"
         if ! block_ipv6_leaks || ! apply_iptables_rules; then
             warn "Firewall setup failed; removing torsystem-owned rules."
-            if remove_iptables_rules && restore_ipv6; then
+            if remove_iptables_rules && restore_ipv6 && reenable_ipv6_if_disabled; then
                 printf '%s\n' "inactive" > "$STATE_FILE"
                 rm -f "$BACKEND_FILE"
             else
@@ -737,23 +823,29 @@ cmd_boot_lock() {
         return 0
     fi
 
-    require_cmds iptables ip6tables
+    require_cmds iptables
     if iptables -t nat -S "$NAT_CHAIN" >/dev/null 2>&1 ||
         iptables -S "$IPTABLES_CHAIN" >/dev/null 2>&1; then
         remove_iptables_rules ||
             die "Could not clear stale torsystem IPv4 rules while restoring the boot kill switch."
     fi
-    if ip6tables -S "$IP6TABLES_CHAIN" >/dev/null 2>&1; then
+    if command -v ip6tables >/dev/null 2>&1 &&
+        ip6tables -S "$IP6TABLES_CHAIN" >/dev/null 2>&1; then
         restore_ipv6 ||
-            die "Could not clear stale torsystem IPv6 rules while restoring the boot kill switch."
+            warn "Could not clear stale torsystem IPv6 rules; continuing with fail-closed IPv6 protection."
     fi
 
-    # Restore IPv6 protection first, but never let its failure skip the IPv4
-    # rules — an unapplied IPv4 kill switch is a real leak at boot.
+    # Restore IPv6 protection first. If the normal block cannot be installed,
+    # fall back to a fail-closed IPv6 rule (or disable IPv6 in the kernel) so
+    # an IPv4-only kill switch never leaves an IPv6 leak at boot.
     local ipv6_ok=1
     if ! block_ipv6_leaks; then
-        ipv6_ok=0
-        warn "Could not restore IPv6 protection; applying IPv4 fail-closed rules anyway."
+        if apply_fail_closed_ipv6_rules; then
+            ipv6_ok=1
+        else
+            ipv6_ok=0
+            warn "IPv6 could not be blocked or disabled; applying IPv4 fail-closed rules anyway."
+        fi
     fi
 
     if ! apply_iptables_rules; then
@@ -764,7 +856,7 @@ cmd_boot_lock() {
     fi
 
     if (( ipv6_ok == 0 )); then
-        die "IPv6 protection could not be restored; IPv4 traffic is still fail-closed."
+        die "IPv6 protection could not be restored and IPv6 could not be disabled; IPv4 traffic is fail-closed, but IPv6 may leak. Run 'stop' and check ip6tables."
     fi
 }
 
@@ -812,6 +904,10 @@ cmd_stop() {
                 bash -c 'ip6tables-restore < "$1"' _ "$IP6TABLES_SAVE_PATH"
         fi
     fi
+
+    # If the boot kill switch had to disable IPv6 because ip6tables was
+    # unusable, restore only the sysctls torsystem changed.
+    reenable_ipv6_if_disabled
 
     echo "inactive" > "$STATE_FILE"
     rm -f "$BACKEND_FILE"
