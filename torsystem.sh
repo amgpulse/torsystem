@@ -16,7 +16,7 @@
 #
 set -euo pipefail
 
-VERSION="1.8.2"
+VERSION="2.0.0"
 
 # ---------- Colors & style ----------
 if [[ -t 1 ]]; then
@@ -492,7 +492,18 @@ block_ipv6_leaks() {
     fi
 
     log "Blocking outbound IPv6 traffic (Tor routing here supports IPv4 only)..."
-    ip6tables -N "$IP6TABLES_CHAIN" || return 1
+    if ip6tables -S "$IP6TABLES_CHAIN" >/dev/null 2>&1; then
+        # Already protecting IPv6? Leave the live chain untouched (flushing a
+        # hooked chain briefly exposes IPv6); only rebuild when incomplete.
+        if ip6tables -C OUTPUT -j "$IP6TABLES_CHAIN" >/dev/null 2>&1 &&
+            ip6tables -C "$IP6TABLES_CHAIN" -o lo -j ACCEPT >/dev/null 2>&1 &&
+            ip6tables -C "$IP6TABLES_CHAIN" -j DROP >/dev/null 2>&1; then
+            return 0
+        fi
+        ip6tables -F "$IP6TABLES_CHAIN" || return 1
+    else
+        ip6tables -N "$IP6TABLES_CHAIN" || return 1
+    fi
     ip6tables -A "$IP6TABLES_CHAIN" -o lo -j ACCEPT || return 1
     ip6tables -A "$IP6TABLES_CHAIN" -j DROP || return 1
     ip6tables -C OUTPUT -j "$IP6TABLES_CHAIN" 2>/dev/null ||
@@ -617,9 +628,15 @@ apply_nftables_rules() {
         tor_uid_filter="meta skuid $TOR_UID accept"
     fi
 
-    remove_nftables_rules || true
+    local delete_clause=""
+    if nft list table inet "$NFTABLES_TABLE" >/dev/null 2>&1; then
+        # Delete and recreate in the same nft transaction so the old rules
+        # stay active until the new ones are committed (no leak window).
+        delete_clause="delete table inet $NFTABLES_TABLE"
+    fi
 
     nft -f - <<EOF || return 1
+${delete_clause}
 table inet $NFTABLES_TABLE {
     set non_tor_nets {
         type ipv4_addr
@@ -650,8 +667,12 @@ EOF
 }
 
 apply_fail_closed_nftables_rules() {
-    remove_nftables_rules || true
+    local delete_clause=""
+    if nft list table inet "$NFTABLES_TABLE" >/dev/null 2>&1; then
+        delete_clause="delete table inet $NFTABLES_TABLE"
+    fi
     nft -f - <<EOF || return 1
+${delete_clause}
 table inet $NFTABLES_TABLE {
     chain filter_output {
         type filter hook output priority 0; policy drop;
@@ -733,6 +754,37 @@ apply_fail_closed_rules() {
         iptables -I OUTPUT 1 -j "$IPTABLES_CHAIN" || return 1
 }
 
+# allow_tor_through_stale_firewall — while repairing an existing fail-closed
+# rule set, let only the Tor user reach the network so Tor can bootstrap. The
+# kill switch stays in place for every other process until the full rules
+# replace it. No-op when the full routing rules are already installed.
+allow_tor_through_stale_firewall() {
+    [[ -n "${TOR_UID:-}" ]] || return 0
+    [[ -f "$BACKEND_FILE" ]] || return 0
+
+    local stale
+    stale="$(<"$BACKEND_FILE")"
+    if [[ "$stale" == "nftables" ]]; then
+        command -v nft >/dev/null 2>&1 || return 0
+        nft list chain inet "$NFTABLES_TABLE" filter_output >/dev/null 2>&1 || return 0
+        # Full rules already allow the Tor user out.
+        nft list chain inet "$NFTABLES_TABLE" nat_output >/dev/null 2>&1 && return 0
+        nft add rule inet "$NFTABLES_TABLE" filter_output \
+            meta skuid "$TOR_UID" accept 2>/dev/null || true
+        return 0
+    fi
+    if [[ "$stale" == "chains" ]]; then
+        command -v iptables >/dev/null 2>&1 || return 0
+        iptables -S "$IPTABLES_CHAIN" >/dev/null 2>&1 || return 0
+        # Full rules already allow the Tor user out.
+        iptables -t nat -C OUTPUT -j "$NAT_CHAIN" >/dev/null 2>&1 && return 0
+        iptables -C "$IPTABLES_CHAIN" -m owner --uid-owner "$TOR_UID" -j ACCEPT >/dev/null 2>&1 ||
+            iptables -I "$IPTABLES_CHAIN" 1 -m owner --uid-owner "$TOR_UID" -j ACCEPT 2>/dev/null || true
+        return 0
+    fi
+    return 0
+}
+
 remove_iptables_rules() {
     local failed=0
     local chain table
@@ -778,15 +830,11 @@ cmd_start() {
     fi
 
     ensure_state_dir
+    local stale_backend=""
     if [[ -f "$BACKEND_FILE" ]]; then
-        local stale_backend
-        stale_backend="$(cat "$BACKEND_FILE")"
-        if [[ "$stale_backend" == "nftables" ]]; then
-            remove_nftables_rules || die "Could not remove stale torsystem nftables table; run 'stop' before retrying."
-        elif [[ "$stale_backend" == "chains" ]]; then
-            remove_iptables_rules || die "Could not remove stale torsystem IPv4 chains; run 'stop' before retrying."
-            restore_ipv6 || die "Could not remove stale torsystem IPv6 rules; run 'stop' before retrying."
-            reenable_ipv6_if_disabled
+        stale_backend="$(<"$BACKEND_FILE")"
+        if [[ "$stale_backend" != "chains" && "$stale_backend" != "nftables" ]]; then
+            stale_backend=""
         fi
     else
         if [[ "$backend" == "nftables" ]]; then
@@ -805,39 +853,94 @@ cmd_start() {
         fi
     fi
 
+    # Snapshot only when we do not already have one from the original start;
+    # repairs must never overwrite the pre-torsystem firewall backup. When the
+    # backend is changing, capture the target backend's state fresh.
+    local need_snapshot=0
+    if [[ -z "$stale_backend" || "$stale_backend" != "$backend" ]]; then
+        need_snapshot=1
+    elif [[ "$backend" == "nftables" ]]; then
+        [[ -f "$NFTABLES_SAVE_PATH" ]] || need_snapshot=1
+    else
+        [[ -f "$IPTABLES_SAVE_PATH" && -f "$IP6TABLES_SAVE_PATH" ]] || need_snapshot=1
+    fi
+
+    # Keep the old kill switch active while Tor restarts. In the minimal
+    # fail-closed state, temporarily let only the Tor user out so it can
+    # bootstrap; everything else stays blocked until the full rules go in.
+    allow_tor_through_stale_firewall
+
     spinner_run "Restarting Tor service" -- systemctl restart tor
     wait_for_tor_bootstrap 180 || die "Tor did not finish bootstrapping; routing was not enabled."
     wait_for_ports_listening || die "Tor's transparent proxy ports are not listening; routing was not enabled."
 
     if [[ "$backend" == "nftables" ]]; then
-        save_nftables_snapshot ||
-            die "Could not save the current nftables ruleset snapshot; routing was not enabled."
+        if (( need_snapshot )); then
+            if ! save_nftables_snapshot; then
+                apply_fail_closed_nftables_rules || true
+                printf '%s\n' "active" > "$STATE_FILE"
+                die "Could not save the nftables snapshot; a fail-closed DROP rule was applied instead."
+            fi
+        fi
         printf '%s\n' "nftables" > "$BACKEND_FILE"
         printf '%s\n' "starting" > "$STATE_FILE"
+        # apply_nftables_rules replaces any existing table in one transaction.
         if ! apply_nftables_rules; then
-            warn "Firewall setup failed; removing torsystem-owned rules."
-            if remove_nftables_rules; then
-                printf '%s\n' "inactive" > "$STATE_FILE"
-                rm -f "$BACKEND_FILE"
-            else
-                warn "Cleanup was incomplete; run 'stop' to remove remaining torsystem rules."
+            if apply_fail_closed_nftables_rules; then
+                printf '%s\n' "active" > "$STATE_FILE"
+                die "Could not apply the full nftables rule set; a fail-closed DROP rule was applied instead. Run 'start' to retry or 'stop' to restore networking."
             fi
-            die "Tor routing was not enabled because nftables firewall setup failed."
+            die "Could not apply nftables firewall protection."
+        fi
+        # New nftables rules are committed; only now drop a stale iptables
+        # stack so traffic is never left without a kill switch.
+        if [[ "$stale_backend" == "chains" ]]; then
+            restore_ipv6 || warn "Could not remove stale torsystem IPv6 rules; they may still block IPv6."
+            remove_iptables_rules ||
+                warn "Could not remove stale iptables rules; both backends may be active. Run 'stop' to clean up."
         fi
     else
-        save_firewall_snapshots ||
-            die "Could not save the current IPv4/IPv6 firewall snapshots; routing was not enabled."
+        if (( need_snapshot )); then
+            if ! save_firewall_snapshots; then
+                apply_fail_closed_rules || true
+                apply_fail_closed_ipv6_rules || true
+                printf '%s\n' "active" > "$STATE_FILE"
+                die "Could not save firewall snapshots; fail-closed protection was applied instead."
+            fi
+        fi
         printf '%s\n' "chains" > "$BACKEND_FILE"
         printf '%s\n' "starting" > "$STATE_FILE"
-        if ! block_ipv6_leaks || ! apply_iptables_rules; then
-            warn "Firewall setup failed; removing torsystem-owned rules."
-            if remove_iptables_rules && restore_ipv6 && reenable_ipv6_if_disabled; then
-                printf '%s\n' "inactive" > "$STATE_FILE"
-                rm -f "$BACKEND_FILE"
-            else
-                warn "Cleanup was incomplete; run 'stop' to remove remaining torsystem rules."
+
+        # iptables cannot replace a hooked chain atomically, so a same-backend
+        # repair has a few-command remove/apply gap. Tor is already bootstrapped
+        # at this point. IPv6 protection is deliberately left in place.
+        if [[ "$stale_backend" == "chains" ]]; then
+            if ! remove_iptables_rules; then
+                # Partial teardown may have weakened the old rule set, so put
+                # an explicit fail-closed rule in place instead of returning
+                # with unknown protection.
+                apply_fail_closed_rules || true
+                apply_fail_closed_ipv6_rules || true
+                printf '%s\n' "active" > "$STATE_FILE"
+                die "Could not rebuild stale torsystem IPv4 chains; a fail-closed DROP rule was applied instead. Run 'start' to retry or 'stop' to restore networking."
             fi
-            die "Tor routing was not enabled because firewall setup failed."
+        fi
+
+        if ! block_ipv6_leaks || ! apply_iptables_rules; then
+            local fc_ok=1
+            apply_fail_closed_rules || fc_ok=0
+            apply_fail_closed_ipv6_rules || fc_ok=0
+            if (( fc_ok )); then
+                printf '%s\n' "active" > "$STATE_FILE"
+                die "Could not apply the full iptables rule set; a fail-closed DROP rule was applied instead. Run 'start' to retry or 'stop' to restore networking."
+            fi
+            die "Could not apply iptables firewall protection."
+        fi
+
+        # iptables is up; now remove a stale nftables stack if we switched.
+        if [[ "$stale_backend" == "nftables" ]]; then
+            remove_nftables_rules ||
+                warn "Could not remove stale nftables table; both backends may be active. Run 'stop' to clean up."
         fi
     fi
 

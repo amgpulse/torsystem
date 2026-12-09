@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-09
+
+### Added
+
+- `status` now reports a distinct `FAIL-CLOSED` state when only the minimal
+  loopback-only `DROP` fallback is installed, instead of claiming `ACTIVE`, and
+  explains that `start` repairs it or `stop` restores normal networking.
+
+### Changed
+
+- The boot kill switch now recovers a missing or invalid firewall backend
+  marker by inferring it from surviving `torsystem` rules, then persists it so
+  `stop` can tear the rules down; previously this failed open.
+- The boot kill switch now falls back to the other available firewall backend
+  when the preferred tool (`nft` or `iptables`) is missing, instead of exiting
+  before any protection is applied.
+- `start` now repairs a fail-closed or stale rule set without disabling the
+  kill switch: the old rules stay active while Tor restarts and bootstraps, and
+  only the Tor user is temporarily allowed through the minimal fallback so Tor
+  can reconnect.
+- `nftables` rule sets are now replaced atomically (`delete` and recreate in a
+  single transaction), removing the window in which no rules were active.
+- When switching firewall backends, the new backend is applied before the old
+  one is removed, so traffic is never left unprotected during the switch.
+- Repairs no longer overwrite the pre-`torsystem` firewall snapshots.
+
+### Fixed
+
+- TCP DNS is no longer redirected to Tor's `DNSPort`, which only serves UDP;
+  external TCP DNS now goes through `TransPort` like other TCP traffic, while
+  private-network DNS remains exempt.
+- `is_active` now requires the complete rule set, including the NAT redirect
+  chain, instead of only the table/chain marker, so a degraded fail-closed
+  state is no longer reported as `ACTIVE` and `start` can repair it.
+- IPv6 protection is left untouched when its chain is already complete, so
+  rebuilding IPv4 rules cannot briefly expose IPv6.
+- Firewall setup failures during `start` now end in a fail-closed state instead
+  of removing all rules and restoring normal networking.
+- A partial failure while removing stale `iptables` chains now installs an
+  explicit fail-closed rule instead of leaving protection in an unknown state.
+
 ## [1.8.2] - 2026-12-08
 
 ### Fixed
@@ -154,7 +195,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `iptables`, with `install`, `start`, `stop`, `restart`, `status` and `check`
   commands, multi-distro package detection, and a built-in leak check.
 
-[Unreleased]: https://github.com/amgpulse/torsystem/compare/v1.8.2...HEAD
+[Unreleased]: https://github.com/amgpulse/torsystem/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/amgpulse/torsystem/compare/v1.8.2...v2.0.0
 [1.8.2]: https://github.com/amgpulse/torsystem/compare/v1.8.1...v1.8.2
 [1.8.1]: https://github.com/amgpulse/torsystem/compare/v1.8.0...v1.8.1
 [1.8.0]: https://github.com/amgpulse/torsystem/compare/v1.7.1...v1.8.0
