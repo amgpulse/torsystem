@@ -152,11 +152,14 @@ infer_boot_backend() {
 is_active() {
     [[ -f "$STATE_FILE" ]] &&
         [[ "$(cat "$STATE_FILE")" == "active" ]] || return 1
-    if [[ -f "$BACKEND_FILE" ]] && [[ "$(cat "$BACKEND_FILE")" == "nftables" ]]; then
+    if [[ -f "$BACKEND_FILE" ]] && [[ "$(<"$BACKEND_FILE")" == "nftables" ]]; then
         command -v nft >/dev/null 2>&1 || return 1
         nft list table inet "$NFTABLES_TABLE" >/dev/null 2>&1 || return 1
+        # The full rule set includes the NAT redirect chain. The fail-closed
+        # fallback only installs filter_output, so a table alone is not enough.
+        nft list chain inet "$NFTABLES_TABLE" nat_output >/dev/null 2>&1 || return 1
         return 0
-    elif [[ -f "$BACKEND_FILE" ]] && [[ "$(cat "$BACKEND_FILE")" == "chains" ]]; then
+    elif [[ -f "$BACKEND_FILE" ]] && [[ "$(<"$BACKEND_FILE")" == "chains" ]]; then
         command -v iptables >/dev/null 2>&1 || return 1
         iptables -C OUTPUT -j "$IPTABLES_CHAIN" >/dev/null 2>&1 || return 1
         iptables -t nat -C OUTPUT -j "$NAT_CHAIN" >/dev/null 2>&1 || return 1
@@ -168,8 +171,39 @@ is_active() {
         _ipv6_kernel_disabled && return 0
         return 1
     else
+        return 1
+    fi
+}
+
+# is_fail_closed — true when routing is marked active/starting but only the
+# minimal loopback-only DROP fallback is installed. This is a degraded state:
+# traffic is not leaking, but it is not being routed through Tor either.
+is_fail_closed() {
+    [[ -f "$STATE_FILE" ]] || return 1
+    local state
+    state="$(<"$STATE_FILE")"
+    [[ "$state" == "active" || "$state" == "starting" ]] || return 1
+    [[ -f "$BACKEND_FILE" ]] || return 1
+
+    local backend
+    backend="$(<"$BACKEND_FILE")"
+    if [[ "$backend" == "nftables" ]]; then
+        command -v nft >/dev/null 2>&1 || return 1
+        nft list table inet "$NFTABLES_TABLE" >/dev/null 2>&1 || return 1
+        # If the NAT chain exists, the full rule set is present.
+        nft list chain inet "$NFTABLES_TABLE" nat_output >/dev/null 2>&1 && return 1
+        # Otherwise it is the fail-closed table only if filter_output exists.
+        nft list chain inet "$NFTABLES_TABLE" filter_output >/dev/null 2>&1 || return 1
         return 0
     fi
+    if [[ "$backend" == "chains" ]]; then
+        command -v iptables >/dev/null 2>&1 || return 1
+        iptables -C OUTPUT -j "$IPTABLES_CHAIN" >/dev/null 2>&1 || return 1
+        # Fail-closed is the IPv4 DROP chain without the NAT redirect hook.
+        iptables -t nat -C OUTPUT -j "$NAT_CHAIN" >/dev/null 2>&1 && return 1
+        return 0
+    fi
+    return 1
 }
 
 detect_pkg_manager() {
@@ -1045,6 +1079,9 @@ cmd_status() {
     if [[ $EUID -eq 0 ]]; then
         if is_active; then
             echo -e "  Status: ${C_GREEN}${C_BOLD}ACTIVE${C_RESET} (${backend:-unknown}) ✅"
+        elif is_fail_closed; then
+            echo -e "  Status: ${C_YELLOW}${C_BOLD}FAIL-CLOSED${C_RESET} (${backend:-unknown}) ⚠"
+            echo -e "  ${C_DIM}Tor routing is incomplete; traffic is blocked. Run 'start' to repair or 'stop' to restore normal networking.${C_RESET}"
         else
             echo -e "  Status: ${C_GRAY}${C_BOLD}INACTIVE${C_RESET} ⭕"
         fi
