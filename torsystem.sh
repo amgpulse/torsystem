@@ -852,6 +852,26 @@ cmd_boot_lock() {
         warn "Tor service account is missing; boot protection will block external traffic."
     fi
 
+    # If the preferred backend's tooling is missing at boot, switch to the
+    # other available backend instead of exiting before any protection exists.
+    if [[ "$backend" == "nftables" ]] && ! command -v nft >/dev/null 2>&1; then
+        if ! command -v iptables >/dev/null 2>&1; then
+            die "Neither nft nor iptables is available; the boot kill switch could not be applied."
+        fi
+        warn "nft is missing at boot; falling back to iptables for the kill switch."
+        backend="chains"
+        printf '%s\n' "$backend" > "$BACKEND_FILE" 2>/dev/null ||
+            warn "Could not update the backend marker; run 'stop' after boot to clean up."
+    elif [[ "$backend" == "chains" ]] && ! command -v iptables >/dev/null 2>&1; then
+        if ! command -v nft >/dev/null 2>&1; then
+            die "Neither iptables nor nft is available; the boot kill switch could not be applied."
+        fi
+        warn "iptables is missing at boot; falling back to nftables for the kill switch."
+        backend="nftables"
+        printf '%s\n' "$backend" > "$BACKEND_FILE" 2>/dev/null ||
+            warn "Could not update the backend marker; run 'stop' after boot to clean up."
+    fi
+
     if [[ "$backend" == "nftables" ]]; then
         require_cmds nft
         remove_nftables_rules || true
