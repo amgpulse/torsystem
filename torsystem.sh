@@ -131,6 +131,24 @@ detect_firewall_backend() {
     fi
 }
 
+# infer_boot_backend — choose a backend when the ownership marker is missing.
+# Prefer existing torsystem-owned rules (so we tear down the right stack),
+# otherwise fall back to whichever firewall tool is available.
+infer_boot_backend() {
+    if command -v nft >/dev/null 2>&1 &&
+        nft list table inet "$NFTABLES_TABLE" >/dev/null 2>&1; then
+        echo "nftables"
+        return 0
+    fi
+    if command -v iptables >/dev/null 2>&1 &&
+        { iptables -t nat -S "$NAT_CHAIN" >/dev/null 2>&1 ||
+            iptables -S "$IPTABLES_CHAIN" >/dev/null 2>&1; }; then
+        echo "chains"
+        return 0
+    fi
+    detect_firewall_backend
+}
+
 is_active() {
     [[ -f "$STATE_FILE" ]] &&
         [[ "$(cat "$STATE_FILE")" == "active" ]] || return 1
@@ -798,18 +816,38 @@ cmd_boot_lock() {
     require_root
 
     local current_state="" backend=""
-    [[ -f "$STATE_FILE" ]] && current_state="$(cat "$STATE_FILE")"
-    [[ -f "$BACKEND_FILE" ]] && backend="$(cat "$BACKEND_FILE")"
-    if [[ "$backend" != "chains" && "$backend" != "nftables" ]] ||
-        { [[ "$current_state" != "active" ]] && [[ "$current_state" != "starting" ]]; }; then
+    [[ -f "$STATE_FILE" ]] && current_state="$(<"$STATE_FILE")"
+    [[ -f "$BACKEND_FILE" ]] && backend="$(<"$BACKEND_FILE")"
+    current_state="${current_state//[[:space:]]/}"
+    backend="${backend//[[:space:]]/}"
+
+    # Routing was never enabled (or was cleanly stopped): nothing to restore.
+    if [[ "$current_state" != "active" && "$current_state" != "starting" ]]; then
         return 0
+    fi
+
+    ensure_state_dir
+
+    # State says routing is on, but the ownership marker is missing/corrupt
+    # (e.g. after an upgrade or an interrupted write). Returning here would
+    # leave the host fail-open, so infer the backend from any surviving
+    # torsystem rules and persist it so 'stop' can tear the rules down.
+    if [[ "$backend" != "chains" && "$backend" != "nftables" ]]; then
+        warn "Firewall backend marker is missing or invalid; applying a fail-closed boot restore."
+        if ! backend="$(infer_boot_backend)"; then
+            die "Routing is marked active but no usable firewall backend was found; the boot kill switch could not be applied."
+        fi
+        if printf '%s\n' "$backend" > "$BACKEND_FILE" 2>/dev/null; then
+            log "Recovered firewall backend marker: ${C_BOLD}${backend}${C_RESET}"
+        else
+            warn "Could not record the recovered firewall backend; run 'stop' after boot to clean up."
+        fi
     fi
 
     if ! TOR_UID="$(detect_tor_uid)"; then
         TOR_UID=""
         warn "Tor service account is missing; boot protection will block external traffic."
     fi
-    ensure_state_dir
 
     if [[ "$backend" == "nftables" ]]; then
         require_cmds nft
