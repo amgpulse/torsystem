@@ -596,8 +596,9 @@ table inet $NFTABLES_TABLE {
     chain nat_output {
         type nat hook output priority -100; policy accept;
         ${tor_uid_nat}
+        # Tor's DNSPort is UDP-only. TCP DNS is intentionally left to the
+        # TransPort redirect below instead of being sent to DNSPort.
         udp dport 53 redirect to :$DNS_PORT
-        tcp dport 53 redirect to :$DNS_PORT
         ip daddr $VIRT_NET tcp flags & (fin | syn | rst | ack) == syn redirect to :$TRANS_PORT
         ip daddr @non_tor_nets return
         tcp flags & (fin | syn | rst | ack) == syn redirect to :$TRANS_PORT
@@ -672,8 +673,10 @@ apply_iptables_rules() {
     if [[ -n "$TOR_UID" ]]; then
         iptables -t nat -A "$NAT_CHAIN" -m owner --uid-owner "$TOR_UID" -j RETURN || return 1
     fi
+    # Tor's DNSPort is UDP-only, so TCP DNS must not be redirected to it.
+    # External TCP DNS falls through to the general TransPort redirect below;
+    # private-network TCP DNS is exempt like other private traffic.
     iptables -t nat -A "$NAT_CHAIN" -p udp --dport 53 -j REDIRECT --to-ports "$DNS_PORT" || return 1
-    iptables -t nat -A "$NAT_CHAIN" -p tcp --dport 53 -j REDIRECT --to-ports "$DNS_PORT" || return 1
     iptables -t nat -A "$NAT_CHAIN" -p tcp -d "$VIRT_NET" --syn -j REDIRECT --to-ports "$TRANS_PORT" || return 1
     for net in "${NON_TOR_NETS[@]}"; do
         iptables -t nat -A "$NAT_CHAIN" -d "$net" -j RETURN || return 1
