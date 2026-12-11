@@ -24,6 +24,26 @@
 
 **torsystem** is a single-file CLI tool that transparently redirects **all** outgoing TCP and DNS traffic on your machine through the [Tor network](https://www.torproject.org/), the same way a VPN would — no per-app configuration, no `torify`, no `proxychains`. Just `start` and every connection on the system goes through Tor.
 
+## ⚡ Quick start
+
+> **First time here?** Run `install` once even if the dependencies are already
+> installed: it prepares `/etc/tor/torrc`, installs the `torsystem` copy under
+> `/usr/local/sbin`, and creates and enables the boot kill-switch unit. `start`
+> expects that setup to exist.
+
+```bash
+git clone https://github.com/amgpulse/torsystem.git
+cd torsystem
+chmod +x torsystem.sh
+sudo ./torsystem.sh install   # one-time setup: prepare torrc + boot kill-switch unit
+sudo ./torsystem.sh start     # route all TCP and DNS traffic through Tor
+sudo ./torsystem.sh status    # check status and the current exit IP
+sudo ./torsystem.sh stop      # restore normal networking
+```
+
+See [Installation](#-installation) for details and [Requirements](#-requirements)
+for the package list.
+
 ## ✨ Features
 
 - 🧅 **System-wide routing** — all TCP + DNS traffic transparently redirected through Tor via `nftables` or `iptables`
@@ -79,13 +99,9 @@ For the optional interactive TUI, install one terminal dialog package:
 
 ## 🚀 Installation
 
-> **First-time setup is required even if the dependencies are already installed.**
-> `install` does more than install packages: it prepares `/etc/tor/torrc`, installs the
-> `torsystem` copy under `/usr/local/sbin`, and creates and enables the systemd
-> kill-switch unit (including its enablement symlink) so protection is restored on boot.
-> Run `sudo ./torsystem.sh install` once before the first `start`, even when `tor`,
-> `nftables`, and the other packages are already present — otherwise `start` may fail
-> because the required runtime configuration has not been created yet.
+> **Reminder:** `install` is the one-time setup step, not just a package installer —
+> run it once before the first `start` even if the dependencies are already present.
+> See [Quick start](#-quick-start) for the full sequence.
 
 ```bash
 git clone https://github.com/amgpulse/torsystem.git
