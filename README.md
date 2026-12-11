@@ -79,6 +79,14 @@ For the optional interactive TUI, install one terminal dialog package:
 
 ## 🚀 Installation
 
+> **First-time setup is required even if the dependencies are already installed.**
+> `install` does more than install packages: it prepares `/etc/tor/torrc`, installs the
+> `torsystem` copy under `/usr/local/sbin`, and creates and enables the systemd
+> kill-switch unit (including its enablement symlink) so protection is restored on boot.
+> Run `sudo ./torsystem.sh install` once before the first `start`, even when `tor`,
+> `nftables`, and the other packages are already present — otherwise `start` may fail
+> because the required runtime configuration has not been created yet.
+
 ```bash
 git clone https://github.com/amgpulse/torsystem.git
 cd torsystem
