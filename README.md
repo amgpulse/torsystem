@@ -41,8 +41,31 @@
 ## 📦 Requirements
 
 - Linux with `sudo` and `systemd`
-- One of: `pacman` (Arch), `apt` (Debian/Ubuntu/Kali/Parrot), `dnf` (Fedora)
+- One supported package manager: `pacman` (Arch), `apt` (Debian/Ubuntu/Kali/Parrot), or `dnf` (Fedora)
+- `bash`
+- `tor`
+- `curl`
 - `python3` (used for Tor ControlPort communication)
+- One firewall backend:
+  - `nftables` (`nft`) — preferred
+  - `iptables` and `ip6tables` — fallback
+- `iproute2` (provides `ss`)
+
+The `install` command detects the distribution and installs these dependencies automatically:
+
+| Distribution | Required packages |
+|---|---|
+| Arch Linux (`pacman`) | `tor nftables iptables curl iproute2 python` |
+| Debian / Ubuntu / Kali / Parrot (`apt`) | `tor nftables iptables curl iproute2 python3` |
+| Fedora (`dnf`) | `tor nftables iptables curl iproute python3` |
+
+For the optional interactive TUI, install one terminal dialog package:
+
+| Distribution | TUI package |
+|---|---|
+| Debian / Ubuntu / Kali / Parrot | `sudo apt install whiptail` |
+| Arch Linux | `sudo pacman -S dialog` |
+| Fedora | `sudo dnf install dialog` |
 
 > **Firewall compatibility:** `torsystem` natively supports both modern `nftables` and legacy `iptables`. When `nft` is present, it creates an isolated `inet torsystem` table that works cleanly alongside existing firewall setups (including `nftables.service` on Arch/Fedora) without conflicts.
 
