@@ -22,6 +22,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `install` now records whether the `tor` service was already enabled at boot, so
   `uninstall` can restore that state accurately.
 
+### Fixed
+
+- `start` now refuses to run when torsystem is not installed (no
+  `torsystem-managed` block in `torrc`). Previously, running `start` after
+  `uninstall` could re-apply routing if the managed block had not been removed.
+- `uninstall` now recognises the managed `torrc` block even when ports, networks
+  or line endings changed after installation, and returns an error with the
+  remaining lines instead of claiming success when cleanup was incomplete.
+
 ## [2.0.0] - 2026-12-09
 
 ### Added

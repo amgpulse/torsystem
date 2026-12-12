@@ -820,6 +820,18 @@ remove_iptables_rules() {
 # ---------- Start ----------
 cmd_start() {
     require_root
+
+    # Refuse to start when torsystem is not installed (for example after
+    # 'uninstall'). Without the managed torrc block Tor will not open
+    # TransPort/DNSPort, and the boot kill-switch unit is part of a complete
+    # install. Checking both makes a post-uninstall 'start' a clear error
+    # instead of a half-start or an accidental re-enable.
+    if [[ ! -f "$KILLSWITCH_SERVICE_PATH" ]] ||
+        [[ ! -f "$TORRC_PATH" ]] ||
+        ! grep -q '^## torsystem-managed' "$TORRC_PATH" 2>/dev/null; then
+        die "torsystem is not installed (missing the boot kill-switch unit or torsystem-managed entries in ${TORRC_PATH}). Run 'sudo $0 install' first."
+    fi
+
     local backend
     backend="$(detect_firewall_backend)"
 
@@ -1132,32 +1144,39 @@ cmd_stop() {
 # is never silently truncated.
 _strip_torsystem_torrc() {
     local src="$1" dst="$2"
-    awk -v virt="$VIRT_NET" -v trans="$TRANS_PORT" -v dns="$DNS_PORT" '
-        { lines[NR] = $0 }
+    awk '
+        {
+            raw[NR] = $0
+            line[NR] = $0
+            sub(/\r$/, "", line[NR])
+        }
         END {
             i = 1
             while (i <= NR) {
-                if (lines[i] == "## torsystem-control-managed") {
+                if (line[i] == "## torsystem-control-managed") {
                     j = i + 1
-                    while (j <= NR && lines[j] != "## torsystem-control-managed-end") j++
+                    while (j <= NR && line[j] != "## torsystem-control-managed-end") j++
                     if (j <= NR) { i = j + 1; continue }
                 }
-                if (lines[i] == "# torsystem-exit-node-begin") {
+                if (line[i] == "# torsystem-exit-node-begin") {
                     j = i + 1
-                    while (j <= NR && lines[j] != "# torsystem-exit-node-end") j++
+                    while (j <= NR && line[j] != "# torsystem-exit-node-end") j++
                     if (j <= NR) { i = j + 1; continue }
                 }
-                if (lines[i] ~ /^## torsystem-managed/ &&
-                    i + 5 <= NR &&
-                    lines[i + 1] == "VirtualAddrNetwork " virt &&
-                    lines[i + 2] == "AutomapHostsOnResolve 1" &&
-                    lines[i + 3] == "TransPort " trans &&
-                    lines[i + 4] == "DNSPort " dns &&
-                    lines[i + 5] == "SocksPort 9050") {
+                # The managed block is written as the marker plus five lines in
+                # this exact order. Match the directive names rather than their
+                # values, so ports/networks changed later (or CRLF endings) are
+                # still recognised and removed.
+                if (line[i] ~ /^## torsystem-managed/ &&
+                    line[i + 1] ~ /^VirtualAddrNetwork[[:blank:]]/ &&
+                    line[i + 2] ~ /^AutomapHostsOnResolve[[:blank:]]/ &&
+                    line[i + 3] ~ /^TransPort[[:blank:]]/ &&
+                    line[i + 4] ~ /^DNSPort[[:blank:]]/ &&
+                    line[i + 5] ~ /^SocksPort[[:blank:]]/) {
                     i += 6
                     continue
                 }
-                print lines[i]
+                print raw[i]
                 i++
             }
         }
@@ -1171,7 +1190,7 @@ cmd_uninstall() {
     require_root
     print_banner
 
-    local assume_yes=0
+    local assume_yes=0 uninstall_ok=1
     case "${1:-}" in
         --yes|-y) assume_yes=1 ;;
         "") ;;
@@ -1258,8 +1277,16 @@ cmd_uninstall() {
         fi
         rm -f "$tmp"
         rm -f -- "$TORRC_BACKUP"
-        if grep -qE 'torsystem-managed|torsystem-control-managed|torsystem-exit-node-begin' "$TORRC_PATH"; then
-            warn "Some torsystem entries in torrc could not be identified and were left in place; review $TORRC_PATH."
+        local leftovers=""
+        leftovers="$(grep -nE '^## torsystem-managed|^## torsystem-control-managed|^# torsystem-exit-node-begin' "$TORRC_PATH" || true)"
+        if [[ -n "$leftovers" ]]; then
+            warn "Some torsystem entries in torrc could not be removed automatically:"
+            local entry
+            while IFS= read -r entry; do
+                echo "      $entry"
+            done <<<"$leftovers"
+            warn "Remove them manually from $TORRC_PATH, or re-run 'install' and then 'uninstall'."
+            uninstall_ok=0
         fi
         ok "Removed torsystem entries from ${C_DIM}$TORRC_PATH${C_RESET}."
     else
@@ -1293,8 +1320,14 @@ cmd_uninstall() {
     ok "Removed torsystem state and firewall snapshots (${C_DIM}$STATE_DIR${C_RESET})."
 
     echo ""
-    ok "${C_BOLD}${C_GREEN}torsystem has been uninstalled.${C_RESET} Installed packages were left in place."
+    if (( uninstall_ok )); then
+        ok "${C_BOLD}${C_GREEN}torsystem has been uninstalled.${C_RESET} Installed packages were left in place."
+        echo ""
+        return 0
+    fi
+    err "torsystem was only partially uninstalled; review the warnings above."
     echo ""
+    return 1
 }
 
 # ---------- Restart / new identity ----------
@@ -1387,7 +1420,7 @@ cmd_status() {
     if command -v curl >/dev/null 2>&1; then
         local ip_info exit_ip
         if ip_info=$(_tor_check_fetch); then
-            exit_ip=$(echo "$ip_info" | grep -oE '"IP":"[^"]+"' | cut -d'"' -f4)
+            exit_ip=$(echo "$ip_info" | grep -oE '"IP":"[^"]+"' | cut -d'"' -f4 || true)
             if [[ -n "$exit_ip" ]]; then
                 echo -e "  Exit IP: ${C_BOLD}${exit_ip}${C_RESET}"
             fi

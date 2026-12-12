@@ -129,6 +129,10 @@ sudo ./torsystem.sh about     # show torsystem version
 sudo ./torsystem.sh update    # check for a newer version (does not install it)
 ```
 
+`start` requires `install` to have been run first. If torsystem is not installed
+(for example after `uninstall`), `start` exits with a message instead of applying
+routing.
+
 | Command   | Description                                              |
 |-----------|-----------------------------------------------------------|
 | `install` | Install prerequisites and configure `torrc`                |
