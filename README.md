@@ -124,6 +124,7 @@ sudo ./torsystem.sh exit-node DE   # prefer a German exit node
 sudo ./torsystem.sh exit-node any  # clear the country preference
 sudo ./torsystem.sh exit-node show # show the configured exit location
 sudo ./torsystem.sh stop      # restore normal networking
+sudo ./torsystem.sh uninstall # remove torsystem configuration (keeps packages)
 sudo ./torsystem.sh about     # show torsystem version
 sudo ./torsystem.sh update    # check for a newer version (does not install it)
 ```
@@ -133,6 +134,7 @@ sudo ./torsystem.sh update    # check for a newer version (does not install it)
 | `install` | Install prerequisites and configure `torrc`                |
 | `start`   | Enable transparent routing through Tor                     |
 | `stop`    | Restore normal networking                                   |
+| `uninstall` | Remove torsystem config, state and boot service (keeps packages) |
 | `restart` | Request a new Tor identity (new exit IP)                    |
 | `exit-node <CC\|any>` | Set a preferred exit country or clear the preference |
 | `exit-node show` | Show the selected exit country |
@@ -142,6 +144,10 @@ sudo ./torsystem.sh update    # check for a newer version (does not install it)
 | `about`   | Show the installed torsystem version                         |
 | `update`  | Check whether a newer version is available; does not install it |
 
+> `uninstall` only removes what torsystem created — packages stay installed. It asks
+> for confirmation, and it refuses to run while routing is active, so run
+> `sudo ./torsystem.sh stop` first.
+
 ## 🖥️ Interactive TUI (optional)
 
 Prefer menus over remembering flags? Run the built-in terminal UI instead — no extra files, it's the same script:
@@ -150,7 +156,7 @@ Prefer menus over remembering flags? Run the built-in terminal UI instead — no
 sudo ./torsystem.sh tui
 ```
 
-This launches a `whiptail`/`dialog`-based menu (works over SSH too, no GUI needed) with six main actions — Install, Start, Stop, Restart, Status, Check — plus **Advanced settings** and **About / version**, presented as a simple list you navigate with arrow keys.
+This launches a `whiptail`/`dialog`-based menu (works over SSH too, no GUI needed) with the main actions — Install, Start, Stop, Restart, Status, Check, and Uninstall — plus **Advanced settings** and **About / version**, presented as a simple list you navigate with arrow keys. Uninstall asks for confirmation and keeps installed packages.
 
 > Requires `whiptail` (preinstalled on most Debian/Ubuntu systems) or `dialog` (Arch/Fedora):
 > ```bash

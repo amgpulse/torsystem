@@ -6,6 +6,7 @@
 #   sudo ./torsystem.sh install     Install prerequisites and configure Tor
 #   sudo ./torsystem.sh start       Enable transparent routing through Tor
 #   sudo ./torsystem.sh stop        Restore normal networking
+#   sudo ./torsystem.sh uninstall   Remove torsystem config (keeps packages)
 #   sudo ./torsystem.sh restart     Request a new Tor identity (new exit IP)
 #   sudo ./torsystem.sh status      Show current status and exit IP
 #   sudo ./torsystem.sh check       Test for DNS/IP leaks
@@ -63,6 +64,9 @@ BACKEND_FILE="$STATE_DIR/firewall-backend"
 # Records the IPv6 sysctls torsystem changed when ip6tables is unusable, so
 # 'stop' can restore only the interfaces that were actually modified.
 IPV6_DISABLED_MARKER="$STATE_DIR/ipv6-disabled"
+# Records whether the tor service was already enabled at boot when torsystem
+# first enabled it, so 'uninstall' can restore that state.
+TOR_WAS_ENABLED_MARKER="$STATE_DIR/tor-was-enabled"
 IPTABLES_CHAIN="TORSYSTEM_OUT"
 NAT_CHAIN="TORSYSTEM_NAT"
 IP6TABLES_CHAIN="TORSYSTEM6_OUT"
@@ -470,6 +474,14 @@ CookieAuthentication 1
 ## torsystem-control-managed-end
 EOF
     ok "Configured the localhost Tor control port with cookie authentication."
+
+    if [[ ! -f "$TOR_WAS_ENABLED_MARKER" ]]; then
+        if systemctl is-enabled tor >/dev/null 2>&1; then
+            printf 'enabled\n' > "$TOR_WAS_ENABLED_MARKER" 2>/dev/null || true
+        else
+            printf 'disabled\n' > "$TOR_WAS_ENABLED_MARKER" 2>/dev/null || true
+        fi
+    fi
 
     if ! systemctl enable tor >/dev/null 2>&1; then
         warn "Could not enable Tor at boot; you may need to enable the tor service manually."
@@ -1113,6 +1125,178 @@ cmd_stop() {
     ok "${C_BOLD}Back to normal networking.${C_RESET}"
 }
 
+# ---------- Uninstall ----------
+# _strip_torsystem_torrc <source> <destination> — write a copy of the torrc
+# without the blocks and directives that 'install' and 'exit-node' added.
+# Blocks that are missing their end marker are kept intact, so a damaged file
+# is never silently truncated.
+_strip_torsystem_torrc() {
+    local src="$1" dst="$2"
+    awk -v virt="$VIRT_NET" -v trans="$TRANS_PORT" -v dns="$DNS_PORT" '
+        { lines[NR] = $0 }
+        END {
+            i = 1
+            while (i <= NR) {
+                if (lines[i] == "## torsystem-control-managed") {
+                    j = i + 1
+                    while (j <= NR && lines[j] != "## torsystem-control-managed-end") j++
+                    if (j <= NR) { i = j + 1; continue }
+                }
+                if (lines[i] == "# torsystem-exit-node-begin") {
+                    j = i + 1
+                    while (j <= NR && lines[j] != "# torsystem-exit-node-end") j++
+                    if (j <= NR) { i = j + 1; continue }
+                }
+                if (lines[i] ~ /^## torsystem-managed/ &&
+                    i + 5 <= NR &&
+                    lines[i + 1] == "VirtualAddrNetwork " virt &&
+                    lines[i + 2] == "AutomapHostsOnResolve 1" &&
+                    lines[i + 3] == "TransPort " trans &&
+                    lines[i + 4] == "DNSPort " dns &&
+                    lines[i + 5] == "SocksPort 9050") {
+                    i += 6
+                    continue
+                }
+                print lines[i]
+                i++
+            }
+        }
+    ' "$src" > "$dst"
+}
+
+# cmd_uninstall — remove torsystem's configuration, firewall leftovers, state,
+# installed copy and boot service. Packages are deliberately left installed.
+# Refuses to run while routing is active.
+cmd_uninstall() {
+    require_root
+    print_banner
+
+    local assume_yes=0
+    case "${1:-}" in
+        --yes|-y) assume_yes=1 ;;
+        "") ;;
+        *) die "Usage: sudo $0 uninstall [--yes]" ;;
+    esac
+
+    # Only allow uninstall after 'stop'; an active kill switch means the user
+    # has not restored normal networking yet.
+    local current_state=""
+    [[ -f "$STATE_FILE" ]] && current_state="$(<"$STATE_FILE")"
+    current_state="${current_state//[[:space:]]/}"
+    if is_active || [[ "$current_state" == "active" || "$current_state" == "starting" ]]; then
+        die "Tor routing is still active. Run 'sudo $0 stop' first, then run 'uninstall' again."
+    fi
+
+    if (( ! assume_yes )); then
+        echo ""
+        warn "This will remove torsystem's configuration:"
+        echo "    - torrc entries added by torsystem (TransPort/DNSPort, ControlPort, exit node)"
+        echo "    - the kill-switch systemd unit and the /usr/local/sbin/torsystem.sh copy"
+        echo "    - torsystem state, firewall snapshots and the original torrc backup"
+        echo ""
+        log "Installed packages (tor, nftables, iptables, ...) will NOT be removed."
+        echo ""
+        local answer=""
+        if ! read -r -p "  Continue? [y/N] " answer; then
+            echo ""
+            log "Uninstall cancelled."
+            return 0
+        fi
+        case "$answer" in
+            y|Y|yes|YES) ;;
+            *)
+                log "Uninstall cancelled."
+                return 0
+                ;;
+        esac
+    fi
+
+    echo ""
+    log "Removing torsystem configuration..."
+
+    # Stop and remove the boot kill-switch unit first, so it cannot re-apply
+    # rules while we tear the firewall down.
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl stop torsystem-killswitch.service >/dev/null 2>&1 || true
+        systemctl disable torsystem-killswitch.service >/dev/null 2>&1 || true
+    fi
+    rm -f -- "$KILLSWITCH_SERVICE_PATH" "$KILLSWITCH_SCRIPT_PATH"
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    ok "Removed the kill-switch service and installed script copy."
+
+    # Remove any firewall leftovers (normally already gone after 'stop', but
+    # this also recovers systems whose state files were lost).
+    if command -v nft >/dev/null 2>&1; then
+        remove_nftables_rules || warn "Could not remove the torsystem nftables table."
+    fi
+    if command -v iptables >/dev/null 2>&1; then
+        remove_iptables_rules || warn "Could not remove all torsystem iptables rules."
+    fi
+    if command -v ip6tables >/dev/null 2>&1 || [[ -f "$IPV6_DISABLED_MARKER" ]]; then
+        restore_ipv6 || warn "Could not remove all torsystem IPv6 rules."
+    fi
+    reenable_ipv6_if_disabled
+    ok "Removed torsystem firewall rules and restored IPv6 settings."
+
+    # Restore torrc by removing only torsystem's blocks; edits made by the user
+    # after installation are preserved.
+    if [[ -f "$TORRC_PATH" ]]; then
+        local tmp
+        tmp="$(mktemp)" || die "Could not create a temporary file for the torrc restore."
+        _strip_torsystem_torrc "$TORRC_PATH" "$tmp"
+        while [[ -s "$tmp" ]] && [[ -z "$(tail -n 1 "$tmp")" ]]; do
+            sed -i '$d' "$tmp"
+        done
+        if [[ -f "$TORRC_BACKUP" ]] && ! cmp -s "$tmp" "$TORRC_BACKUP"; then
+            warn "torrc has other edits; removed only torsystem's entries (your edits were kept)."
+        fi
+        if ! cat "$tmp" > "$TORRC_PATH"; then
+            rm -f "$tmp"
+            die "Could not write the restored torrc."
+        fi
+        rm -f "$tmp"
+        rm -f -- "$TORRC_BACKUP"
+        if grep -qE 'torsystem-managed|torsystem-control-managed|torsystem-exit-node-begin' "$TORRC_PATH"; then
+            warn "Some torsystem entries in torrc could not be identified and were left in place; review $TORRC_PATH."
+        fi
+        ok "Removed torsystem entries from ${C_DIM}$TORRC_PATH${C_RESET}."
+    else
+        warn "torrc not found; skipping torrc cleanup."
+    fi
+
+    # Restore Tor's boot enablement when the pre-install state was recorded.
+    if command -v systemctl >/dev/null 2>&1; then
+        if [[ -f "$TOR_WAS_ENABLED_MARKER" ]]; then
+            local tor_was
+            tor_was="$(tr -d '[:space:]' < "$TOR_WAS_ENABLED_MARKER")"
+            if [[ "$tor_was" == "disabled" ]]; then
+                systemctl disable tor >/dev/null 2>&1 || true
+                ok "Restored Tor's boot enablement (it was disabled before torsystem enabled it)."
+            else
+                ok "Left Tor enabled at boot (it was already enabled)."
+            fi
+        else
+            warn "Tor's prior boot-enablement state was not recorded; leaving enablement unchanged."
+        fi
+
+        if systemctl is-active --quiet tor; then
+            spinner_run "Restarting Tor with the restored configuration" -- systemctl restart tor ||
+                warn "Could not restart Tor; restart it manually to apply the restored torrc."
+        fi
+    fi
+
+    # Remove state, snapshots and markers last: reenable_ipv6_if_disabled()
+    # above still needs the IPv6 marker.
+    rm -rf -- "$STATE_DIR"
+    ok "Removed torsystem state and firewall snapshots (${C_DIM}$STATE_DIR${C_RESET})."
+
+    echo ""
+    ok "${C_BOLD}${C_GREEN}torsystem has been uninstalled.${C_RESET} Installed packages were left in place."
+    echo ""
+}
+
 # ---------- Restart / new identity ----------
 cmd_restart() {
     require_root
@@ -1458,7 +1642,7 @@ cmd_tui() {
     while true; do
         local choice exitstatus
         if choice=$("$backend" --title "torsystem — Tor Network Control" \
-            --menu "Choose an action:" 22 72 10 \
+            --menu "Choose an action:" 23 72 11 \
             "1" "Install prerequisites"                 \
             "2" "Start routing through Tor"              \
             "3" "Stop routing (restore normal network)"   \
@@ -1467,7 +1651,8 @@ cmd_tui() {
             "6" "Run leak check"                              \
             "7" "Advanced settings"                            \
             "8" "About / version"                              \
-            "9" "Exit" \
+            "9" "Uninstall torsystem (keep packages)"          \
+            "10" "Exit" \
             3>&1 1>&2 2>&3); then
             exitstatus=0
         else
@@ -1491,7 +1676,14 @@ cmd_tui() {
             6) _tui_run_and_show "$backend" "Leak check" cmd_check || true ;;
             7) cmd_tui_advanced "$backend" ;;
             8) _tui_about "$backend" || true ;;
-            9) break ;;
+            9)
+                if _tui_confirm "$backend" "Uninstall torsystem and remove its configuration? Packages will NOT be removed, and Tor routing must be stopped first."; then
+                    if _tui_run_and_show "$backend" "Uninstalling torsystem..." cmd_uninstall --yes; then
+                        break
+                    fi
+                fi
+                ;;
+            10) break ;;
         esac
     done
     clear
@@ -1630,6 +1822,7 @@ usage() {
     ${C_CYAN}install${C_RESET}     Install prerequisites and configure torrc
     ${C_CYAN}start${C_RESET}       Enable transparent routing through Tor
     ${C_CYAN}stop${C_RESET}        Restore normal networking
+    ${C_CYAN}uninstall${C_RESET}   Remove torsystem configuration and boot service (keeps packages)
     ${C_CYAN}restart${C_RESET}     Request a new Tor identity
     ${C_CYAN}status${C_RESET}      Show current status and exit IP
     ${C_CYAN}check${C_RESET}       Verify traffic is really passing through Tor
@@ -1650,6 +1843,7 @@ main() {
         start)    cmd_start ;;
         boot-lock) cmd_boot_lock ;;
         stop)     cmd_stop ;;
+        uninstall) shift; cmd_uninstall "$@" ;;
         restart)  cmd_restart ;;
         status)   cmd_status ;;
         check)    cmd_check ;;

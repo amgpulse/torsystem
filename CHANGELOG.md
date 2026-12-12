@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Added an `uninstall` command (CLI and TUI) that removes torsystem's `torrc`
+  entries, state, firewall snapshots, installed script copy and boot kill-switch
+  unit while leaving packages installed. It asks for confirmation, refuses to run
+  while routing is active, and restores Tor's boot enablement when the pre-install
+  state was recorded.
 - `status` now reports a distinct `FAIL-CLOSED` state when only the minimal
   loopback-only `DROP` fallback is installed, instead of claiming `ACTIVE`, and
   explains that `start` repairs it or `stop` restores normal networking.
