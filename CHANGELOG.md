@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.1] - 2026-12-12
+
+### Fixed
+
+- `start` now refuses to run when torsystem is not installed (missing the boot
+  kill-switch unit or the `torsystem-managed` block in `torrc`). Previously,
+  running `start` after `uninstall` could re-apply routing if the managed block
+  had not been removed.
+- `uninstall` now recognises the managed `torrc` block even when ports, networks
+  or line endings changed after installation, and returns an error with the
+  remaining lines instead of claiming success when cleanup was incomplete.
+
 ## [2.1.0] - 2026-12-12
 
 ### Added
@@ -21,15 +33,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `install` now records whether the `tor` service was already enabled at boot, so
   `uninstall` can restore that state accurately.
-
-### Fixed
-
-- `start` now refuses to run when torsystem is not installed (no
-  `torsystem-managed` block in `torrc`). Previously, running `start` after
-  `uninstall` could re-apply routing if the managed block had not been removed.
-- `uninstall` now recognises the managed `torrc` block even when ports, networks
-  or line endings changed after installation, and returns an error with the
-  remaining lines instead of claiming success when cleanup was incomplete.
 
 ## [2.0.0] - 2026-12-09
 
@@ -219,7 +222,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `iptables`, with `install`, `start`, `stop`, `restart`, `status` and `check`
   commands, multi-distro package detection, and a built-in leak check.
 
-[Unreleased]: https://github.com/amgpulse/torsystem/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/amgpulse/torsystem/compare/v2.1.1...HEAD
+[2.1.1]: https://github.com/amgpulse/torsystem/compare/v2.1.0...v2.1.1
 [2.1.0]: https://github.com/amgpulse/torsystem/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/amgpulse/torsystem/compare/v1.8.2...v2.0.0
 [1.8.2]: https://github.com/amgpulse/torsystem/compare/v1.8.1...v1.8.2
