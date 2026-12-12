@@ -15,7 +15,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux-blue)](#requirements)
 [![Made with Tor](https://img.shields.io/badge/powered%20by-Tor-7D4698?logo=torproject&logoColor=white)](https://www.torproject.org/)
-[![Changelog](https://img.shields.io/badge/changelog-2.0.0-blue)](CHANGELOG.md)
+[![Changelog](https://img.shields.io/badge/changelog-2.1.0-blue)](CHANGELOG.md)
 
 </div>
 

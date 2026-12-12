@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [2.0.0] - 2026-12-09
+## [2.1.0] - 2026-12-12
 
 ### Added
 
@@ -16,6 +16,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unit while leaving packages installed. It asks for confirmation, refuses to run
   while routing is active, and restores Tor's boot enablement when the pre-install
   state was recorded.
+
+### Changed
+
+- `install` now records whether the `tor` service was already enabled at boot, so
+  `uninstall` can restore that state accurately.
+
+## [2.0.0] - 2026-12-09
+
+### Added
+
 - `status` now reports a distinct `FAIL-CLOSED` state when only the minimal
   loopback-only `DROP` fallback is installed, instead of claiming `ACTIVE`, and
   explains that `start` repairs it or `stop` restores normal networking.
@@ -200,7 +210,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `iptables`, with `install`, `start`, `stop`, `restart`, `status` and `check`
   commands, multi-distro package detection, and a built-in leak check.
 
-[Unreleased]: https://github.com/amgpulse/torsystem/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/amgpulse/torsystem/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/amgpulse/torsystem/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/amgpulse/torsystem/compare/v1.8.2...v2.0.0
 [1.8.2]: https://github.com/amgpulse/torsystem/compare/v1.8.1...v1.8.2
 [1.8.1]: https://github.com/amgpulse/torsystem/compare/v1.8.0...v1.8.1
